@@ -1376,6 +1376,9 @@ const AdminPanel = ({ onClose, gameState }: { onClose: () => void; gameState: Ga
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
   const [userSearch, setUserSearch] = useState('');
   const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
+  const [confirmAdminUserId, setConfirmAdminUserId] = useState<string | null>(null);
+  const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
+  const [adminActionFeedback, setAdminActionFeedback] = useState<{ userId: string; type: 'success' | 'error'; text: string } | null>(null);
   const [usersCpfMap, setUsersCpfMap] = useState<Record<string, string>>({});
   const [usersEmailMap, setUsersEmailMap] = useState<Record<string, string>>({});
   const [usersWhatsappMap, setUsersWhatsappMap] = useState<Record<string, string>>({});
@@ -1405,12 +1408,14 @@ const AdminPanel = ({ onClose, gameState }: { onClose: () => void; gameState: Ga
         const whatsappMap: Record<string, string> = {};
         const list: UserProfile[] = [];
         snap.docs.forEach((d) => {
-          const data = d.data() as UserProfile;
+          const raw = d.data() as UserProfile;
+          const uid = raw.userId || d.id;
+          const data: UserProfile = { ...raw, userId: uid };
           list.push(data);
-          if (data.userId) {
-            if (data.cpf) cpfMap[data.userId] = data.cpf;
-            if (data.email) emailMap[data.userId] = data.email;
-            if (data.whatsapp) whatsappMap[data.userId] = data.whatsapp;
+          if (uid) {
+            if (data.cpf) cpfMap[uid] = data.cpf;
+            if (data.email) emailMap[uid] = data.email;
+            if (data.whatsapp) whatsappMap[uid] = data.whatsapp;
           }
         });
         setUsersList(list);
@@ -1466,6 +1471,54 @@ const AdminPanel = ({ onClose, gameState }: { onClose: () => void; gameState: Ga
     } catch (e) {
       console.error(e);
       alert('Erro ao recusar aposta.');
+    }
+  };
+
+  const handleToggleAdmin = async (targetUser: UserProfile) => {
+    if (!targetUser?.userId) return;
+    if (targetUser.email?.toLowerCase() === ADMIN_EMAIL) {
+      setAdminActionFeedback({
+        userId: targetUser.userId,
+        type: 'error',
+        text: 'O administrador principal não pode ter a permissão removida.',
+      });
+      return;
+    }
+    if (targetUser.userId === auth.currentUser?.uid) {
+      setAdminActionFeedback({
+        userId: targetUser.userId,
+        type: 'error',
+        text: 'Você não pode alterar sua própria permissão.',
+      });
+      return;
+    }
+
+    const nextRole = targetUser.role === 'admin' ? 'user' : 'admin';
+    setUpdatingUserId(targetUser.userId);
+    setAdminActionFeedback(null);
+    try {
+      await updateDoc(doc(db, 'users', targetUser.userId), {
+        role: nextRole,
+        updatedAt: serverTimestamp(),
+      });
+      setConfirmAdminUserId(null);
+      setAdminActionFeedback({
+        userId: targetUser.userId,
+        type: 'success',
+        text:
+          nextRole === 'admin'
+            ? 'Usuário promovido a Administrador com sucesso!'
+            : 'Permissão de administrador removida com sucesso!',
+      });
+    } catch (e: any) {
+      console.error('Erro ao alterar permissão:', e);
+      setAdminActionFeedback({
+        userId: targetUser.userId,
+        type: 'error',
+        text: 'Erro ao alterar permissão: ' + (e?.message || 'verifique sua conexão/permissão.'),
+      });
+    } finally {
+      setUpdatingUserId(null);
     }
   };
 
@@ -2102,6 +2155,76 @@ const AdminPanel = ({ onClose, gameState }: { onClose: () => void; gameState: Ga
 
                         {isExpanded && (
                           <div className="border-t border-white/5 bg-black/20 p-4 space-y-3">
+                            {u.email?.toLowerCase() !== ADMIN_EMAIL && u.userId !== auth.currentUser?.uid && (
+                              <div className="space-y-2">
+                                {confirmAdminUserId === u.userId ? (
+                                  <div className="bg-amber-500/10 border border-amber-500/30 rounded-2xl p-3 space-y-2.5">
+                                    <p className="text-[11px] text-amber-200 font-bold text-center">
+                                      {u.role === 'admin'
+                                        ? 'Remover permissão de administrador deste usuário?'
+                                        : 'Conceder acesso TOTAL de administrador para este usuário?'}
+                                    </p>
+                                    <div className="flex gap-2">
+                                      <button
+                                        type="button"
+                                        disabled={updatingUserId === u.userId}
+                                        onClick={() => handleToggleAdmin(u)}
+                                        className={cn(
+                                          "flex-1 h-10 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center justify-center gap-1.5 transition-all active:scale-95 disabled:opacity-50",
+                                          u.role === 'admin'
+                                            ? "bg-red-500 text-white"
+                                            : "bg-amber-500 text-black"
+                                        )}
+                                      >
+                                        {updatingUserId === u.userId ? (
+                                          <Loader2 className="animate-spin" size={14} />
+                                        ) : (
+                                          <span>CONFIRMAR</span>
+                                        )}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={updatingUserId === u.userId}
+                                        onClick={() => setConfirmAdminUserId(null)}
+                                        className="flex-1 h-10 rounded-xl border border-white/10 text-white/70 text-[10px] font-black uppercase tracking-widest active:scale-95 transition-all"
+                                      >
+                                        <span>CANCELAR</span>
+                                      </button>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={updatingUserId === u.userId}
+                                    onClick={() => {
+                                      setAdminActionFeedback(null);
+                                      setConfirmAdminUserId(u.userId);
+                                    }}
+                                    className={cn(
+                                      "w-full h-11 rounded-2xl text-[10px] font-black uppercase tracking-widest flex items-center justify-center gap-2 transition-all active:scale-95 disabled:opacity-40 border cursor-pointer",
+                                      u.role === 'admin'
+                                        ? "bg-red-500/10 border-red-500/20 text-red-400"
+                                        : "bg-amber-500/15 border-amber-500/30 text-amber-300"
+                                    )}
+                                  >
+                                    <ShieldCheck size={15} />
+                                    <span>{u.role === 'admin' ? 'REMOVER PERMISSÃO DE ADMIN' : 'TORNAR ADMINISTRADOR'}</span>
+                                  </button>
+                                )}
+
+                                {adminActionFeedback?.userId === u.userId && (
+                                  <div className={cn(
+                                    "rounded-xl px-3 py-2 text-[11px] font-bold text-center border",
+                                    adminActionFeedback.type === 'success'
+                                      ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                                      : "bg-red-500/10 border-red-500/30 text-red-300"
+                                  )}>
+                                    {adminActionFeedback.text}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
                             <div className="text-[10px] font-black uppercase tracking-widest text-white/40 px-1">
                               Apostas de {u.name || 'Usuário'} ({userBets.length})
                             </div>
