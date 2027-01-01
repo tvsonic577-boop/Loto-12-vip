@@ -7,15 +7,26 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
     function isSignedIn() {
       return request.auth != null;
     }
 
+    function isVerifiedAdminEmail() {
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'tvsonic577@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
     function isAdmin() {
-      return isSignedIn() && (
-        request.auth.token.email.lower() == 'tvsonic577@gmail.com' ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+      return isVerifiedAdminEmail() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
       );
     }
 
@@ -23,35 +34,147 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
-    // User profiles
+    function isValidUser(data) {
+      return data.keys().hasAll(['userId', 'name', 'email', 'role']) &&
+        data.keys().hasOnly(['userId', 'name', 'email', 'cpf', 'whatsapp', 'photoURL', 'role', 'updatedAt']) &&
+        data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 180 &&
+        data.role in ['user', 'admin'] &&
+        (!data.keys().hasAny(['cpf']) || (data.cpf is string && data.cpf.size() <= 20)) &&
+        (!data.keys().hasAny(['whatsapp']) || (data.whatsapp is string && data.whatsapp.size() <= 30)) &&
+        (!data.keys().hasAny(['photoURL']) || (data.photoURL is string && data.photoURL.size() <= 500));
+    }
+
+    function isValidBet(data) {
+      return data.keys().hasAll(['serial', 'userId', 'userName', 'numbers', 'status', 'round', 'createdAt']) &&
+        data.keys().hasOnly(['serial', 'userId', 'userName', 'numbers', 'status', 'hits', 'round', 'createdAt', 'paymentId', 'paidAt']) &&
+        data.serial is string && data.serial.size() >= 3 && data.serial.size() <= 40 &&
+        data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 120 &&
+        data.numbers is list && data.numbers.size() == 15 &&
+        data.status in ['pending', 'active', 'winner', 'loser'] &&
+        data.round is number && data.round >= 1 && data.round <= 1000000 &&
+        (!data.keys().hasAny(['hits']) || (data.hits is number && data.hits >= 0 && data.hits <= 15)) &&
+        (!data.keys().hasAny(['paymentId']) || (data.paymentId is string && data.paymentId.size() >= 1 && data.paymentId.size() <= 64));
+    }
+
+    function isValidGameState(data) {
+      return data.keys().hasOnly([
+          'accumulatedPrize',
+          'currentPool',
+          'roundNumber',
+          'lastDrawResult',
+          'lastPrizePerWinner',
+          'lastWinnersCount',
+          'lastTotalPrize',
+          'lastActivatedBetId',
+          'lastUpdate',
+          'updatedAt'
+        ]) &&
+        (!data.keys().hasAny(['accumulatedPrize']) || (data.accumulatedPrize is number && data.accumulatedPrize >= 0 && data.accumulatedPrize <= 100000000)) &&
+        (!data.keys().hasAny(['currentPool']) || (data.currentPool is number && data.currentPool >= 0 && data.currentPool <= 100000000)) &&
+        (!data.keys().hasAny(['roundNumber']) || (data.roundNumber is number && data.roundNumber >= 1 && data.roundNumber <= 1000000)) &&
+        (!data.keys().hasAny(['lastDrawResult']) || data.lastDrawResult == null || (data.lastDrawResult is list && data.lastDrawResult.size() == 15)) &&
+        (!data.keys().hasAny(['lastPrizePerWinner']) || (data.lastPrizePerWinner is number && data.lastPrizePerWinner >= 0)) &&
+        (!data.keys().hasAny(['lastWinnersCount']) || (data.lastWinnersCount is number && data.lastWinnersCount >= 0)) &&
+        (!data.keys().hasAny(['lastTotalPrize']) || (data.lastTotalPrize is number && data.lastTotalPrize >= 0)) &&
+        (!data.keys().hasAny(['lastActivatedBetId']) || (data.lastActivatedBetId is string && data.lastActivatedBetId.size() <= 128));
+    }
+
+    // User profiles (PII restricted to owner or admin)
     match /users/{userId} {
-      allow read: if isSignedIn() && (isOwner(userId) || isAdmin());
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isOwner(userId) && 
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUser(request.resource.data) &&
+        request.resource.data.userId == userId &&
         (
-          (!request.resource.data.keys().hasAny(['role']) || request.resource.data.role == 'user') ||
-          (request.resource.data.role == 'admin' && request.auth.token.email.lower() == 'tvsonic577@gmail.com')
+          request.resource.data.role == 'user' ||
+          (request.resource.data.role == 'admin' && isVerifiedAdminEmail())
         );
-      allow update: if isAdmin() || (isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']));
-      allow delete: if isAdmin();
+      allow update: if isValidId(userId) &&
+        isValidUser(request.resource.data) &&
+        request.resource.data.userId == resource.data.userId &&
+        (
+          isAdmin() ||
+          (isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']))
+        );
+      allow delete: if isValidId(userId) && isAdmin();
     }
 
     // Bets
     match /bets/{betId} {
-      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow get: if isValidId(betId) && isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && 
+      allow create: if isValidId(betId) &&
+        isSignedIn() &&
+        isValidBet(request.resource.data) &&
         request.resource.data.userId == request.auth.uid &&
-        request.resource.data.numbers.size() == 15 &&
         request.resource.data.status == 'pending' &&
-        request.resource.data.round is number;
-      allow update, delete: if isAdmin() || (isOwner(resource.data.userId) && resource.data.status == 'pending');
+        request.resource.data.createdAt == request.time &&
+        !request.resource.data.keys().hasAny(['hits', 'paymentId', 'paidAt']) &&
+        (
+          !exists(/databases/$(database)/documents/system/state) ||
+          request.resource.data.round == get(/databases/$(database)/documents/system/state).data.roundNumber
+        );
+      allow update: if isValidId(betId) &&
+        isValidBet(request.resource.data) &&
+        request.resource.data.userId == resource.data.userId &&
+        (
+          isAdmin() ||
+          (
+            isOwner(resource.data.userId) &&
+            resource.data.status == 'pending' &&
+            request.resource.data.status == 'active' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'paymentId', 'paidAt']) &&
+            request.resource.data.paidAt == request.time &&
+            request.resource.data.paymentId is string &&
+            request.resource.data.paymentId.matches('^(mock_[a-zA-Z0-9_]+|[0-9]{1,20})$') &&
+            getAfter(/databases/$(database)/documents/system/state).data.lastActivatedBetId == betId
+          )
+        );
+      allow delete: if isValidId(betId) && (
+        isAdmin() ||
+        (isOwner(resource.data.userId) && resource.data.status == 'pending')
+      );
     }
 
     // System state
     match /system/{docId} {
-      allow read: if true;
-      allow write: if isAdmin();
+      allow get: if docId == 'state';
+      allow list: if false;
+      allow create: if docId == 'state' && isAdmin() && isValidGameState(request.resource.data);
+      allow update: if docId == 'state' &&
+        isValidGameState(request.resource.data) &&
+        (
+          isAdmin() ||
+          (
+            isSignedIn() &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currentPool', 'lastActivatedBetId']) &&
+            request.resource.data.lastActivatedBetId is string &&
+            isValidId(request.resource.data.lastActivatedBetId) &&
+            request.resource.data.currentPool is number &&
+            (
+              (
+                resource.data.keys().hasAny(['currentPool']) &&
+                resource.data.currentPool is number &&
+                request.resource.data.currentPool >= resource.data.currentPool + 9.99 &&
+                request.resource.data.currentPool <= resource.data.currentPool + 10.01
+              ) ||
+              (
+                !resource.data.keys().hasAny(['currentPool']) &&
+                request.resource.data.currentPool >= 9.99 &&
+                request.resource.data.currentPool <= 10.01
+              )
+            ) &&
+            get(/databases/$(database)/documents/bets/$(request.resource.data.lastActivatedBetId)).data.userId == request.auth.uid &&
+            get(/databases/$(database)/documents/bets/$(request.resource.data.lastActivatedBetId)).data.status == 'pending' &&
+            getAfter(/databases/$(database)/documents/bets/$(request.resource.data.lastActivatedBetId)).data.status == 'active'
+          )
+        );
+      allow delete: if false;
     }
   }
 }

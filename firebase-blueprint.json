@@ -1,60 +1,70 @@
 {
   "entities": {
     "User": {
-      "title": "User Profile",
-      "description": "User account information and role",
+      "title": "User",
+      "description": "Perfil de usuário autenticado na Loto 12 VIP.",
       "type": "object",
       "properties": {
-        "userId": { "type": "string" },
-        "name": { "type": "string" },
-        "email": { "type": "string" },
-        "cpf": { "type": "string" },
-        "photoURL": { "type": "string" },
-        "role": { "type": "string", "enum": ["user", "admin"] },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "userId": { "type": "string", "description": "UID do Firebase Auth.", "maxLength": 128 },
+        "name": { "type": "string", "description": "Nome completo.", "maxLength": 120 },
+        "email": { "type": "string", "description": "E-mail do usuário.", "maxLength": 180 },
+        "cpf": { "type": "string", "description": "CPF informado pelo usuário.", "maxLength": 20 },
+        "whatsapp": { "type": "string", "description": "Telefone WhatsApp.", "maxLength": 30 },
+        "photoURL": { "type": "string", "description": "URL da foto de perfil.", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["user", "admin"], "description": "Papel de acesso." },
+        "updatedAt": { "type": "string", "description": "Timestamp da última atualização." }
       },
-      "required": ["userId", "name", "role", "cpf"]
+      "required": ["userId", "name", "email", "role"]
     },
     "Bet": {
       "title": "Bet",
-      "description": "A user's lottery bet",
+      "description": "Aposta registrada com 15 números e status de pagamento.",
       "type": "object",
       "properties": {
-        "userId": { "type": "string" },
-        "userName": { "type": "string" },
-        "numbers": { "type": "array", "items": { "type": "integer" } },
+        "serial": { "type": "string", "description": "Código único da aposta.", "maxLength": 40 },
+        "userId": { "type": "string", "description": "UID do apostador.", "maxLength": 128 },
+        "userName": { "type": "string", "description": "Nome exibido na aposta.", "maxLength": 120 },
+        "numbers": { "type": "array", "description": "Lista com exatamente 15 dezenas escolhidas." },
         "status": { "type": "string", "enum": ["pending", "active", "winner", "loser"] },
-        "hits": { "type": "integer" },
-        "round": { "type": "integer" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "hits": { "type": "number", "description": "Quantidade de acertos no sorteio." },
+        "round": { "type": "number", "description": "Número do concurso." },
+        "paymentId": { "type": "string", "description": "ID do pagamento no Mercado Pago ou teste.", "maxLength": 64 },
+        "paidAt": { "type": "string", "description": "Timestamp da confirmação de pagamento." },
+        "createdAt": { "type": "string", "description": "Timestamp da criação." }
       },
-      "required": ["userId", "numbers", "status", "round"]
+      "required": ["serial", "userId", "userName", "numbers", "status", "round", "createdAt"]
     },
     "GameState": {
-      "title": "Game State",
-      "description": "Global state of the lottery system",
+      "title": "GameState",
+      "description": "Estado global da rodada e prêmios.",
       "type": "object",
       "properties": {
         "accumulatedPrize": { "type": "number" },
         "currentPool": { "type": "number" },
-        "roundNumber": { "type": "integer" },
-        "lastDrawResult": { "type": "array", "items": { "type": "integer" } },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      }
+        "roundNumber": { "type": "number" },
+        "lastDrawResult": { "type": "array" },
+        "lastPrizePerWinner": { "type": "number" },
+        "lastWinnersCount": { "type": "number" },
+        "lastTotalPrize": { "type": "number" },
+        "lastActivatedBetId": { "type": "string", "maxLength": 128 },
+        "lastUpdate": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": []
     }
   },
   "firestore": {
     "/users/{userId}": {
-      "schema": "User",
-      "description": "User profiles"
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Perfis de usuário protegidos por dono/admin."
     },
     "/bets/{betId}": {
-      "schema": "Bet",
-      "description": "User bets"
+      "schema": { "$ref": "#/entities/Bet" },
+      "description": "Apostas vinculadas ao usuário autenticado."
     },
-    "/system/state": {
-      "schema": "GameState",
-      "description": "Global settings and accumulated prizes"
+    "/system/{docId}": {
+      "schema": { "$ref": "#/entities/GameState" },
+      "description": "Documento público de leitura 'state' com estado global do concurso."
     }
   }
 }

@@ -21,6 +21,8 @@ export interface Bet {
   status: BetStatus;
   hits?: number;
   round: number;
+  paymentId?: string;
+  paidAt?: any;
   createdAt: any;
 }
 
@@ -28,7 +30,11 @@ export interface GameState {
   accumulatedPrize: number;
   currentPool: number;
   roundNumber: number;
-  lastDrawResult?: number[];
+  lastDrawResult?: number[] | null;
   lastPrizePerWinner?: number;
+  lastWinnersCount?: number;
+  lastTotalPrize?: number;
+  lastActivatedBetId?: string;
+  lastUpdate?: any;
   updatedAt: any;
 }

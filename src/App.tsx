@@ -1,9 +1,10 @@
-import { useState, useEffect, useCallback, useRef, FormEvent } from 'react';
+import { Component, ReactNode, useState, useEffect, useCallback, useRef, FormEvent } from 'react';
 import { 
   auth, db, signInWithGoogle, signOut,
   createUserWithEmailAndPassword, signInWithEmailAndPassword,
-  onSnapshot, collection, query, where, addDoc, updateDoc, 
-  serverTimestamp, doc, setDoc, getDoc, writeBatch, deleteDoc, getDocs, increment
+  onSnapshot, collection, query, where, limit, addDoc, updateDoc, 
+  serverTimestamp, doc, setDoc, getDoc, writeBatch, deleteDoc, getDocs, increment,
+  handleFirestoreError, OperationType
 } from './lib/firebase';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { UserProfile, Bet, GameState, BetStatus } from './types';
@@ -11,7 +12,7 @@ import {
   Trophy, User as UserIcon, LogOut, CheckCircle2, XCircle, 
   Loader2, ShieldCheck, Clock, Ticket, Info, Wallet,
   Calendar, History, Send, CheckCircle, Trash2, Trash, RefreshCw,
-  PlusCircle, Target, ArrowUpCircle, Clover
+  PlusCircle, Target, ArrowUpCircle, Clover, Copy, QrCode, ExternalLink, Check
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { clsx, type ClassValue } from 'clsx';
@@ -21,11 +22,68 @@ function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-const VALOR_APOSTA = 10;
+const VALOR_APOSTA = 10.00;
+const formatBRL = (value: number) =>
+  value.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const TOTAL_NUMBERS = 25;
 const NUMBERS_TO_PICK = 15;
 const MIN_HITS_TO_WIN = 12;
 const ADMIN_EMAIL = 'tvsonic577@gmail.com';
+
+class CheckoutErrorBoundary extends Component<
+  { children: ReactNode; onBack: () => void; onRetry: () => void },
+  { hasError: boolean; message: string }
+> {
+  declare props: { children: ReactNode; onBack: () => void; onRetry: () => void };
+  declare setState: (state: { hasError: boolean; message: string }) => void;
+  state = { hasError: false, message: '' };
+
+  constructor(props: { children: ReactNode; onBack: () => void; onRetry: () => void }) {
+    super(props);
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Erro inesperado ao abrir o PIX.' };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error('Checkout render error:', error?.message || error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="space-y-6 py-8 text-center">
+          <div className="bg-red-500/10 border border-red-500/30 rounded-3xl p-6 space-y-2">
+            <h3 className="text-white font-black text-lg">Não foi possível exibir o PIX</h3>
+            <p className="text-red-300/80 text-xs">{this.state.message}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              this.setState({ hasError: false, message: '' });
+              this.props.onRetry();
+            }}
+            className="w-full h-14 bg-indigo-500 text-white font-black rounded-2xl active:scale-95 transition-all"
+          >
+            TENTAR NOVAMENTE
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              this.setState({ hasError: false, message: '' });
+              this.props.onBack();
+            }}
+            className="w-full h-12 border border-white/10 text-white/70 font-bold rounded-2xl active:scale-95 transition-all"
+          >
+            VOLTAR PARA MINHAS APOSTAS
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -51,7 +109,215 @@ export default function App() {
   const [needsProfile, setNeedsProfile] = useState(false);
   const [selectedBetForCheckout, setSelectedBetForCheckout] = useState<Bet | null>(null);
 
+  // Mercado Pago PIX Checkout State
+  const [checkoutPaymentId, setCheckoutPaymentId] = useState<string | null>(null);
+  const [checkoutQrCode, setCheckoutQrCode] = useState<string>('');
+  const [checkoutQrCodeBase64, setCheckoutQrCodeBase64] = useState<string>('');
+  const [checkoutLoading, setCheckoutLoading] = useState(false);
+  const [checkoutPaid, setCheckoutPaid] = useState(false);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [isSimulatingSuccess, setIsSimulatingSuccess] = useState(false);
+  const activatingBetIdsRef = useRef<Set<string>>(new Set());
+  const mainRef = useRef<HTMLElement>(null);
+
   const cpfToEmail = (cpf: string) => `${cpf.replace(/\D/g, '')}@loteriavip.com`;
+
+  const resetCheckoutState = useCallback(() => {
+    setCheckoutPaymentId(null);
+    setCheckoutQrCode('');
+    setCheckoutQrCodeBase64('');
+    setCheckoutLoading(false);
+    setCheckoutPaid(false);
+    setPaymentError(null);
+    setCopied(false);
+    setIsSimulatingSuccess(false);
+  }, []);
+
+  const handleStartCheckout = useCallback((bet: Bet) => {
+    resetCheckoutState();
+    setSelectedBetForCheckout(bet);
+    if (bet.status === 'active') {
+      setCheckoutPaid(true);
+    }
+    setView('checkout');
+    requestAnimationFrame(() => {
+      mainRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+    });
+  }, [resetCheckoutState]);
+
+  const initiatePayment = useCallback(async (bet: Bet) => {
+    if (!bet?.id) return;
+    setCheckoutLoading(true);
+    setPaymentError(null);
+    try {
+      const response = await fetch('/api/create-payment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          betId: bet.id,
+          description: `Aposta Loto 12 VIP - Série ${bet.serial}`,
+          email: user?.email || 'cliente@loto12vip.com.br',
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data?.error || 'Não foi possível gerar o QR Code PIX.');
+      }
+      if (!data?.id) {
+        throw new Error('Resposta inválida do serviço de pagamento.');
+      }
+      setCheckoutPaymentId(String(data.id));
+      setCheckoutQrCode(String(data.qr_code || ''));
+      setCheckoutQrCodeBase64(String(data.qr_code_base64 || ''));
+      if (data.status === 'approved') {
+        setCheckoutPaid(true);
+      }
+    } catch (err: any) {
+      console.error('Erro ao iniciar pagamento PIX:', err?.message || err);
+      setPaymentError(err?.message || 'Erro ao gerar cobrança PIX. Tente novamente.');
+    } finally {
+      setCheckoutLoading(false);
+    }
+  }, [user]);
+
+  const activateBetWithPool = useCallback(async (betId: string, paymentId: string) => {
+    if (!betId || !paymentId || activatingBetIdsRef.current.has(betId)) return;
+    activatingBetIdsRef.current.add(betId);
+    try {
+      const betRef = doc(db, 'bets', betId);
+      const betSnap = await getDoc(betRef);
+      if (!betSnap.exists()) return;
+
+      const betData = betSnap.data() as Bet;
+      if (betData.status === 'active') {
+        setCheckoutPaid(true);
+        setSelectedBetForCheckout((prev) => (prev?.id === betId ? { ...prev, status: 'active', paymentId } : prev));
+        return;
+      }
+
+      const stateRef = doc(db, 'system', 'state');
+      const stateSnap = await getDoc(stateRef);
+      const currentPool = stateSnap.exists() ? Number(stateSnap.data()?.currentPool || 0) : 0;
+      const newPool = Number((currentPool + VALOR_APOSTA).toFixed(2));
+
+      const batch = writeBatch(db);
+      batch.update(betRef, {
+        status: 'active',
+        paymentId,
+        paidAt: serverTimestamp(),
+      });
+      if (stateSnap.exists()) {
+        batch.update(stateRef, {
+          currentPool: newPool,
+          lastActivatedBetId: betId,
+        });
+      }
+      await batch.commit();
+
+      setCheckoutPaid(true);
+      setSelectedBetForCheckout((prev) => (prev?.id === betId ? { ...prev, status: 'active', paymentId } : prev));
+    } catch (err) {
+      console.error('Erro ao ativar aposta após pagamento:', err);
+      handleFirestoreError(err, OperationType.WRITE, `bets/${betId}`);
+    } finally {
+      activatingBetIdsRef.current.delete(betId);
+    }
+  }, []);
+
+  // Auto-generate PIX when entering checkout for a pending bet
+  useEffect(() => {
+    if (
+      view === 'checkout' &&
+      selectedBetForCheckout?.id &&
+      selectedBetForCheckout.status === 'pending' &&
+      !checkoutPaymentId &&
+      !checkoutLoading &&
+      !checkoutPaid &&
+      !paymentError
+    ) {
+      initiatePayment(selectedBetForCheckout);
+    }
+  }, [view, selectedBetForCheckout, checkoutPaymentId, checkoutLoading, checkoutPaid, paymentError, initiatePayment]);
+
+  // Poll Mercado Pago status while awaiting payment
+  useEffect(() => {
+    if (view !== 'checkout' || !checkoutPaymentId || checkoutPaid || !selectedBetForCheckout?.id) return;
+
+    let cancelled = false;
+    const betId = selectedBetForCheckout.id;
+    const checkStatus = async () => {
+      try {
+        const res = await fetch(`/api/payment-status/${encodeURIComponent(checkoutPaymentId)}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!cancelled && data?.status === 'approved') {
+          await activateBetWithPool(betId, checkoutPaymentId);
+        }
+      } catch (err) {
+        console.error('Erro ao verificar status PIX:', err);
+      }
+    };
+
+    const interval = setInterval(checkStatus, 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [view, checkoutPaymentId, checkoutPaid, selectedBetForCheckout, activateBetWithPool]);
+
+  const handleSimulatePaymentSuccess = async () => {
+    if (!checkoutPaymentId || !checkoutPaymentId.startsWith('mock_') || !selectedBetForCheckout?.id) return;
+    setIsSimulatingSuccess(true);
+    try {
+      const res = await fetch(`/api/simulate-payment-success/${encodeURIComponent(checkoutPaymentId)}`, {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data?.error || 'Falha ao simular pagamento.');
+      }
+      await activateBetWithPool(selectedBetForCheckout.id, checkoutPaymentId);
+    } catch (err: any) {
+      alert(err?.message || 'Erro ao simular confirmação de pagamento.');
+    } finally {
+      setIsSimulatingSuccess(false);
+    }
+  };
+
+  const handleCopyToClipboard = async (text: string) => {
+    if (!text) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2500);
+    } catch {
+      alert('Não foi possível copiar automaticamente. Selecione e copie o código.');
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    try {
+      await signInWithGoogle();
+    } catch (err: any) {
+      if (err?.code === 'auth/popup-closed-by-user' || err?.code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      console.error('Erro no login com Google:', err?.code || err?.message);
+      alert('Não foi possível entrar com o Google. Tente novamente.');
+    }
+  };
 
   const handleCpfLogin = async (e: FormEvent) => {
     e.preventDefault();
@@ -64,8 +330,8 @@ export default function App() {
       await signInWithEmailAndPassword(auth, cpfToEmail(loginCpf), loginPassword);
     } catch (err: any) {
       console.error(err);
-      if (err.code === 'auth/user-not-found' || err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
-        alert('Usuário ou senha incorretos.');
+      if (err?.code === 'auth/user-not-found' || err?.code === 'auth/wrong-password' || err?.code === 'auth/invalid-credential') {
+        alert('CPF ou senha incorretos.');
       } else {
         alert('Erro ao entrar. Verifique sua conexão.');
       }
@@ -76,7 +342,7 @@ export default function App() {
 
   const handleCpfRegister = async (e: FormEvent) => {
     e.preventDefault();
-    if (regName.length < 3) return alert('Nome muito curto');
+    if (regName.trim().length < 3) return alert('Nome muito curto');
     if (regCpf.length < 11) return alert('CPF inválido');
     if (regPhone.length < 10) return alert('Telefone inválido');
     if (regPassword.length < 6) return alert('A senha precisa ter no mínimo 6 caracteres');
@@ -87,23 +353,23 @@ export default function App() {
       const userCredential = await createUserWithEmailAndPassword(auth, email, regPassword);
       const u = userCredential.user;
 
-      // Criar perfil imediatamente
-      const role = email === `${ADMIN_EMAIL.split('@')[0]}@loteriavip.com` || u.email === ADMIN_EMAIL ? 'admin' : 'user';
       const newProfile: UserProfile = {
         userId: u.uid,
-        name: regName,
-        email: email,
-        role,
-        cpf: regCpf.replace(/\D/g, ''),
-        whatsapp: regPhone.replace(/\D/g, ''),
-        updatedAt: serverTimestamp()
+        name: regName.trim().slice(0, 120),
+        email,
+        role: 'user',
+        cpf: regCpf.replace(/\D/g, '').slice(0, 11),
+        whatsapp: regPhone.replace(/\D/g, '').slice(0, 15),
+        updatedAt: serverTimestamp(),
       };
       await setDoc(doc(db, 'users', u.uid), newProfile);
       setProfile(newProfile);
     } catch (err: any) {
       console.error(err);
-      if (err.code === 'auth/email-already-in-use') {
+      if (err?.code === 'auth/email-already-in-use') {
         alert('Este CPF já está cadastrado.');
+      } else if (err?.code === 'auth/operation-not-allowed') {
+        alert('Cadastro por CPF indisponível no momento. Use Entrar com Google.');
       } else {
         alert('Erro ao cadastrar. Verifique sua conexão.');
       }
@@ -116,39 +382,55 @@ export default function App() {
   useEffect(() => {
     let profileUnsub: (() => void) | null = null;
     const authUnsub = onAuthStateChanged(auth, async (u) => {
+      if (profileUnsub) {
+        profileUnsub();
+        profileUnsub = null;
+      }
+
       setUser(u);
       if (u) {
-        // Se o e-mail for do admin, tentamos garantir que o doc de usuário exista e tenha a role
-        if (u.email === ADMIN_EMAIL) {
-          const uRef = doc(db, 'users', u.uid);
-          const uSnap = await getDoc(uRef);
-          if (!uSnap.exists()) {
-            await setDoc(uRef, {
-              userId: u.uid,
-              name: u.displayName || 'Admin',
-              email: u.email,
-              role: 'admin',
-              updatedAt: serverTimestamp()
-            });
-          } else if (uSnap.data().role !== 'admin') {
-            await updateDoc(uRef, { role: 'admin' });
+        if (u.email?.toLowerCase() === ADMIN_EMAIL && u.emailVerified) {
+          try {
+            const uRef = doc(db, 'users', u.uid);
+            const uSnap = await getDoc(uRef);
+            if (!uSnap.exists()) {
+              await setDoc(uRef, {
+                userId: u.uid,
+                name: (u.displayName || 'Admin').slice(0, 120),
+                email: u.email,
+                role: 'admin',
+                updatedAt: serverTimestamp(),
+              });
+            } else if (uSnap.data().role !== 'admin') {
+              await updateDoc(uRef, { role: 'admin' });
+            }
+          } catch (err) {
+            console.error('Erro ao verificar perfil admin:', err);
           }
         }
 
-        profileUnsub = onSnapshot(doc(db, 'users', u.uid), async (snap) => {
-          if (snap.exists()) {
-            const data = snap.data() as UserProfile;
-            setProfile(data);
-            
-            if (!data.cpf || !data.whatsapp) setNeedsProfile(true);
-            else setNeedsProfile(false);
-          } else {
-            setNeedsProfile(true);
+        profileUnsub = onSnapshot(
+          doc(db, 'users', u.uid),
+          (snap) => {
+            if (snap.exists()) {
+              const data = snap.data() as UserProfile;
+              setProfile(data);
+              setNeedsProfile(!data.cpf || !data.whatsapp);
+            } else {
+              setNeedsProfile(true);
+            }
+          },
+          (err) => {
+            console.error('Erro ao carregar perfil:', err);
           }
-        });
+        );
       } else {
         setProfile(null);
+        setMyBets([]);
         setNeedsProfile(false);
+        resetCheckoutState();
+        setSelectedBetForCheckout(null);
+        setView('home');
         setLoading(false);
       }
     });
@@ -156,24 +438,26 @@ export default function App() {
       authUnsub();
       if (profileUnsub) profileUnsub();
     };
-  }, []);
+  }, [resetCheckoutState]);
 
   const handleProfileSubmit = async () => {
     if (!user || cpfInput.length < 11 || whatsappInput.length < 10) return;
     setIsSubmitting(true);
     try {
-      const role = user.email === ADMIN_EMAIL ? 'admin' : 'user';
+      const isVerifiedAdmin = user.email?.toLowerCase() === ADMIN_EMAIL && user.emailVerified;
+      const role = isVerifiedAdmin ? 'admin' : 'user';
       const newProfile: UserProfile = {
         userId: user.uid,
-        name: user.displayName || 'Usuário',
-        email: user.email || '',
-        photoURL: user.photoURL || undefined,
+        name: (user.displayName || 'Usuário').slice(0, 120),
+        email: (user.email || '').slice(0, 180),
+        ...(user.photoURL ? { photoURL: user.photoURL.slice(0, 500) } : {}),
         role,
-        cpf: cpfInput,
-        whatsapp: whatsappInput,
-        updatedAt: serverTimestamp()
+        cpf: cpfInput.replace(/\D/g, '').slice(0, 11),
+        whatsapp: whatsappInput.replace(/\D/g, '').slice(0, 15),
+        updatedAt: serverTimestamp(),
       };
       await setDoc(doc(db, 'users', user.uid), newProfile);
+      setProfile(newProfile);
       setNeedsProfile(false);
     } catch (e) {
       console.error(e);
@@ -185,57 +469,54 @@ export default function App() {
 
   const handleLogoClick = () => {
     setView('home');
-    // Force a scroll to top and reset any local states if needed
     window.scrollTo({ top: 0, behavior: 'smooth' });
-    // In a real SPA, this is the "Home" button
   };
 
   const deleteBet = async (betId: string) => {
     if (!confirm('Deseja excluir esta aposta pendente?')) return;
     try {
-      // In firestore.rules we should allow delete if owner & pending
-      await updateDoc(doc(db, 'bets', betId), { status: 'loser', userId: 'deleted' }); // Hidden way or real delete if rules allowed
-      // For now, let's just use a dedicated field to "hide" it if we don't want to change rules right now
-      // Better: let's assume valid rules for delete in a moment
+      await deleteDoc(doc(db, 'bets', betId));
     } catch (e) {
+      console.error('Erro ao excluir aposta:', e);
       alert('Erro ao excluir aposta.');
     }
   };
 
   // 2. Global Game State
   useEffect(() => {
-    const unsub = onSnapshot(doc(db, 'system', 'state'), (snap) => {
-      if (snap.exists()) {
-        setGameState(snap.data() as GameState);
-      } else {
-        // Init state - only if admin logs in or we can do it manually
-        // For survival, we ensure loading is finished even if it doesn't exist
+    const unsub = onSnapshot(
+      doc(db, 'system', 'state'),
+      (snap) => {
+        if (snap.exists()) {
+          setGameState(snap.data() as GameState);
+        } else {
+          setGameState({
+            accumulatedPrize: 0,
+            currentPool: 0,
+            roundNumber: 1,
+            updatedAt: new Date(),
+          });
+        }
+        setLoading(false);
+      },
+      (err) => {
+        console.error('Firebase State Error:', err);
         setGameState({
           accumulatedPrize: 0,
           currentPool: 0,
           roundNumber: 1,
-          updatedAt: new Date()
+          updatedAt: new Date(),
         });
+        setLoading(false);
       }
-      setLoading(false);
-    }, (err) => {
-      console.error("Firebase State Error:", err);
-      // Fallback to allow app to load
-      setGameState({
-        accumulatedPrize: 0,
-        currentPool: 0,
-        roundNumber: 1,
-        updatedAt: new Date()
-      });
-      setLoading(false);
-    });
+    );
     return () => unsub();
   }, []);
 
-  const totalPrize = (gameState?.accumulatedPrize || 0) + ((gameState?.currentPool || 0) * 0.8);
+  const totalPrize = (gameState?.accumulatedPrize || 0) + (gameState?.currentPool || 0) * 0.8;
 
   const handleSupportClick = () => {
-    window.open('https://wa.me/5562996346075?text=Olá, preciso de suporte com a Loto 12 VIP', '_blank');
+    window.open('https://wa.me/5562996346075?text=Olá, preciso de suporte com a Loto 12 VIP', '_blank', 'noopener,noreferrer');
   };
 
   // 3. User Bets
@@ -243,11 +524,18 @@ export default function App() {
     if (!user) return;
     const q = query(
       collection(db, 'bets'),
-      where('userId', '==', user.uid)
+      where('userId', '==', user.uid),
+      limit(100)
     );
-    return onSnapshot(q, (snap) => {
-      setMyBets(snap.docs.map(d => ({ id: d.id, ...d.data() } as Bet)));
-    });
+    return onSnapshot(
+      q,
+      (snap) => {
+        setMyBets(snap.docs.map((d) => ({ id: d.id, ...d.data() } as Bet)));
+      },
+      (err) => {
+        console.error('Erro ao carregar apostas:', err);
+      }
+    );
   }, [user]);
 
   const toggleNumber = (n: number) => {
@@ -271,8 +559,8 @@ export default function App() {
     if (!user || selectedNumbers.length !== NUMBERS_TO_PICK || !gameState) return;
     setIsSubmitting(true);
     
-    // Capturamos os dados locais para garantir que não usemos referências mutáveis
-    const userSnapshot = { uid: user.uid, displayName: user.displayName };
+    const resolvedName = (profile?.name || user.displayName || 'Usuário').slice(0, 120);
+    const userSnapshot = { uid: user.uid, displayName: resolvedName };
     const currentSelectedNumbers = [...selectedNumbers];
     const currentRound = gameState.roundNumber;
     
@@ -282,7 +570,7 @@ export default function App() {
       const betForDb = {
         serial,
         userId: userSnapshot.uid,
-        userName: userSnapshot.displayName || 'Usuário',
+        userName: userSnapshot.displayName,
         numbers: currentSelectedNumbers,
         status: 'pending' as BetStatus,
         round: currentRound,
@@ -295,22 +583,16 @@ export default function App() {
         id: docRef.id,
         serial,
         userId: userSnapshot.uid,
-        userName: userSnapshot.displayName || 'Usuário',
+        userName: userSnapshot.displayName,
         numbers: currentSelectedNumbers,
         status: 'pending' as BetStatus,
         round: currentRound,
         createdAt: Date.now()
       };
 
-      setSelectedBetForCheckout(cleanBet);
-      setView('checkout');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      
-      // Limpeza posterior para evitar lag na transição
-      setTimeout(() => {
-        setSelectedNumbers([]);
-        setIsSubmitting(false);
-      }, 500);
+      setSelectedNumbers([]);
+      setIsSubmitting(false);
+      handleStartCheckout(cleanBet);
 
     } catch (e: any) {
       console.error("ERROR PLACING BET:", e?.message || "Unknown error");
@@ -329,8 +611,8 @@ export default function App() {
 
   if (!user || needsProfile) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center p-6 bg-[#0a0a0c] relative overflow-hidden">
-        <div className="absolute top-0 left-0 w-full h-full">
+      <div className="flex-1 flex flex-col items-center justify-start p-6 bg-[#0a0a0c] relative overflow-y-auto no-scrollbar w-full min-h-screen">
+        <div className="fixed top-0 left-0 w-full h-full pointer-events-none">
           <div className="absolute top-[-10%] left-[-10%] w-[40%] h-[40%] bg-indigo-500/20 blur-[120px] rounded-full" />
           <div className="absolute bottom-[-10%] right-[-10%] w-[40%] h-[40%] bg-purple-500/20 blur-[120px] rounded-full" />
         </div>
@@ -338,7 +620,7 @@ export default function App() {
         <motion.div 
           initial={{ y: 20, opacity: 0 }}
           animate={{ y: 0, opacity: 1 }}
-          className="relative z-10 text-center w-full max-w-xs"
+          className="relative z-10 text-center w-full max-w-sm my-auto py-8"
         >
           <div className="w-20 h-20 bg-amber-500/10 border border-amber-500/40 rounded-3xl flex items-center justify-center mb-8 mx-auto shadow-[0_0_30px_rgba(251,191,36,0.2)]">
             <Clover className="text-[#FFD700] fill-[#FFD700]/10 drop-shadow-[0_0_15px_rgba(255,215,0,0.5)]" size={44} />
@@ -466,7 +748,8 @@ export default function App() {
                 </div>
                 
                 <button 
-                  onClick={signInWithGoogle}
+                  type="button"
+                  onClick={handleGoogleSignIn}
                   className="w-full h-14 bg-white/5 text-white/80 border border-white/10 font-bold rounded-2xl flex items-center justify-center gap-3 active:scale-95 transition-all"
                 >
                   <img src="https://www.google.com/favicon.ico" className="w-5 h-5 opacity-80" alt="google" />
@@ -538,6 +821,21 @@ export default function App() {
         </div>
       </motion.div>
 
+      {/* Draw Schedule Description */}
+      <div className="bg-[#141418] border border-white/10 rounded-3xl p-5 flex items-start gap-4">
+        <div className="w-11 h-11 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 shrink-0">
+          <Calendar size={20} />
+        </div>
+        <div className="space-y-1">
+          <h4 className="text-white font-black text-xs uppercase tracking-widest">
+            Sorteios: Segunda e Quinta-feira
+          </h4>
+          <p className="text-white/60 text-xs leading-relaxed">
+            Todos os nossos sorteios acontecem semanalmente, toda <span className="text-white font-bold">segunda</span> e <span className="text-white font-bold">quinta-feira</span>, com total transparência e apuração baseada nos números oficiais da <span className="text-amber-300 font-bold">Lotofácil da Caixa</span>.
+          </p>
+        </div>
+      </div>
+
       {/* Actions */}
       <div className="grid grid-cols-1 gap-4">
         <button 
@@ -549,7 +847,7 @@ export default function App() {
           </div>
           <div className="text-left">
             <div className="text-white font-black">FAZER NOVA APOSTA</div>
-            <div className="text-white/40 text-[10px] font-bold uppercase tracking-widest">Apenas R$ {VALOR_APOSTA},00</div>
+            <div className="text-white/40 text-[10px] font-bold uppercase tracking-widest">Apenas R$ {formatBRL(VALOR_APOSTA)}</div>
           </div>
         </button>
 
@@ -574,7 +872,7 @@ export default function App() {
       {/* Results History (Quick View) */}
       <div className="space-y-4">
         <h4 className="text-xs font-black text-white/40 uppercase tracking-widest px-2">Último Sorteio</h4>
-        {gameState?.lastDrawResult ? (
+        {Array.isArray(gameState?.lastDrawResult) && gameState.lastDrawResult.length > 0 ? (
           <div className="bg-[#141418] rounded-3xl p-6 border border-white/5">
             <div className="flex flex-wrap justify-center gap-2">
               {gameState.lastDrawResult.map(n => (
@@ -632,14 +930,22 @@ export default function App() {
 
       <div className="pt-4 border-t border-white/5 space-y-4 bg-[#0a0a0c] z-10">
         <button 
+          type="button"
           disabled={selectedNumbers.length !== NUMBERS_TO_PICK || isSubmitting}
           onClick={handlePlaceBet}
           className="w-full h-16 bg-emerald-500 disabled:bg-white/5 disabled:text-white/20 text-white font-black rounded-2xl active:scale-95 transition-all shadow-xl shadow-emerald-500/20 flex items-center justify-center gap-2"
         >
-          {isSubmitting ? <Loader2 className="animate-spin" /> : <>CONFIRMAR APOSTA • R$ {VALOR_APOSTA}</>}
+          {isSubmitting ? (
+            <span className="flex items-center justify-center gap-2">
+              <Loader2 className="animate-spin" size={20} />
+              <span>GERANDO PIX...</span>
+            </span>
+          ) : (
+            <span>CONFIRMAR APOSTA • R$ {formatBRL(VALOR_APOSTA)}</span>
+          )}
         </button>
-        <button onClick={() => setView('home')} className="w-full h-12 text-white/40 font-bold hover:text-white transition-colors">
-          CANCELAR
+        <button type="button" onClick={() => setView('home')} className="w-full h-12 text-white/40 font-bold hover:text-white transition-colors">
+          <span>CANCELAR</span>
         </button>
       </div>
     </div>
@@ -678,8 +984,7 @@ export default function App() {
                   )}
                   onClick={() => {
                     if (bet.status === 'pending') {
-                      setSelectedBetForCheckout(bet);
-                      setView('checkout');
+                      handleStartCheckout(bet);
                     }
                   }}
                   >
@@ -719,67 +1024,208 @@ export default function App() {
     </div>
   );
 
-  const renderCheckout = () => (
-    <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
-      <div className="text-center">
-        <div className="w-20 h-20 bg-indigo-500/10 rounded-[2.5rem] flex items-center justify-center mx-auto mb-4 border border-indigo-500/20">
-          <Wallet className="text-indigo-500" size={32} />
-        </div>
-        <h2 className="text-3xl font-black text-white tracking-tighter">Checkout</h2>
-        <p className="text-white/40 text-sm">Realize o pagamento para ativar sua aposta.</p>
-      </div>
-
-      <div className="bg-[#141418] rounded-[2.5rem] p-8 border border-white/5 space-y-6">
-        <div className="flex justify-between items-center pb-6 border-b border-white/5">
-          <div className="text-left">
-            <div className="text-[10px] text-white/40 font-black uppercase tracking-widest">Valor do Jogo</div>
-            <div className="text-2xl font-black text-white">R$ {VALOR_APOSTA},00</div>
+  const renderCheckout = () => {
+    if (!selectedBetForCheckout) {
+      return (
+        <div className="space-y-6 py-8 text-center">
+          <div className="bg-[#141418] rounded-[2.5rem] p-8 border border-white/5 space-y-4">
+            <h2 className="text-2xl font-black text-white">Nenhuma aposta selecionada</h2>
+            <p className="text-white/50 text-sm">Selecione uma aposta pendente para gerar o PIX.</p>
           </div>
-          <div className="text-right">
-            <div className="text-[10px] text-white/40 font-black uppercase tracking-widest">Série</div>
-            <div className="text-sm font-black text-indigo-400">{selectedBetForCheckout?.serial}</div>
-          </div>
-        </div>
-
-        <div className="space-y-4">
-          <h4 className="text-xs font-black text-white/60 uppercase tracking-widest text-center">Formas de Pagamento</h4>
-          <a 
-            href="https://mpago.la/1anBvFU" 
-            target="_blank" 
-            rel="noreferrer"
-            className="w-full block"
+          <button
+            type="button"
+            onClick={() => setView('history')}
+            className="w-full h-14 bg-indigo-500 text-white font-black rounded-2xl active:scale-95 transition-all"
           >
-            <button className="w-full h-16 bg-white text-black font-black rounded-2xl flex items-center justify-between px-6 active:scale-95 transition-all outline-none">
-              <span>PIX COPIA E COLA</span>
-              <ArrowUpCircle size={20} className="rotate-90" />
-            </button>
-          </a>
-          <div className="bg-indigo-500/5 p-8 rounded-[2rem] border border-indigo-500/20 text-center">
-             <div className="text-white font-black text-xs space-y-3">
-                <p className="text-indigo-400 text-[10px] tracking-widest uppercase">Regra de Ativação</p>
-                <p className="leading-relaxed text-sm">
-                  TIRE PRINT DESTA TELA E ENVIE NO SUPORTE COM O COMPROVANTE DE PIX PARA LIBERAÇÃO DA CARTELA!
-                </p>
-             </div>
-          </div>
+            IR PARA MINHAS APOSTAS
+          </button>
         </div>
-      </div>
+      );
+    }
 
-      <div className="bg-indigo-500/10 p-6 rounded-3xl border border-indigo-500/20 flex gap-4">
-        <div className="text-indigo-400 shrink-0"><Info size={20} /></div>
-        <p className="text-[11px] text-indigo-200/70 font-medium leading-relaxed">
-          Após realizar o PIX, sua aposta será validada automaticamente em até 5 minutos pela nossa equipe financeira.
-        </p>
-      </div>
+    const isAlreadyPaid = checkoutPaid || selectedBetForCheckout.status === 'active';
+    const isLoadingPix = checkoutLoading || (!checkoutPaymentId && !paymentError);
+    const qrImageSrc = checkoutQrCodeBase64
+      ? (checkoutQrCodeBase64.startsWith('data:')
+          ? checkoutQrCodeBase64
+          : `data:image/png;base64,${checkoutQrCodeBase64}`)
+      : checkoutQrCode
+        ? `https://api.qrserver.com/v1/create-qr-code/?size=260x260&data=${encodeURIComponent(checkoutQrCode)}`
+        : '';
 
-      <button 
-        onClick={() => setView('history')}
-        className="w-full h-16 border border-white/10 rounded-2xl text-white/60 font-black tracking-widest hover:text-white transition-all active:scale-95"
-      >
-        VOLTAR PARA MINHAS APOSTAS
-      </button>
-    </div>
-  );
+    return (
+      <div className="space-y-6 pb-8">
+        <div className="text-center">
+          <div className={cn(
+            "w-20 h-20 rounded-[2.5rem] flex items-center justify-center mx-auto mb-4 border",
+            isAlreadyPaid
+              ? "bg-emerald-500/10 border-emerald-500/30"
+              : "bg-indigo-500/10 border-indigo-500/20"
+          )}>
+            {isAlreadyPaid ? (
+              <CheckCircle2 className="text-emerald-400" size={36} />
+            ) : (
+              <QrCode className="text-indigo-400" size={32} />
+            )}
+          </div>
+          <h2 className="text-3xl font-black text-white tracking-tighter">
+            {isAlreadyPaid ? 'Pagamento Confirmado!' : 'Pagamento PIX'}
+          </h2>
+          <p className="text-white/40 text-sm">
+            {isAlreadyPaid
+              ? 'Sua aposta já está ativa e concorrendo nesta rodada.'
+              : 'Escaneie o QR Code ou copie o código PIX para liberar seu jogo.'}
+          </p>
+        </div>
+
+        <div className="bg-[#141418] rounded-[2.5rem] p-6 border border-white/5 space-y-6">
+          <div className="flex justify-between items-center pb-5 border-b border-white/5">
+            <div className="text-left">
+              <div className="text-[10px] text-white/40 font-black uppercase tracking-widest">Valor do Jogo</div>
+              <div className="text-2xl font-black text-white">R$ {formatBRL(VALOR_APOSTA)}</div>
+            </div>
+            <div className="text-right">
+              <div className="text-[10px] text-white/40 font-black uppercase tracking-widest">Série</div>
+              <div className="text-sm font-black text-indigo-400">{selectedBetForCheckout?.serial || '—'}</div>
+            </div>
+          </div>
+
+          {isAlreadyPaid ? (
+            <div className="space-y-4 text-center py-4">
+              <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-3xl p-6 space-y-2">
+                <p className="text-emerald-400 font-black text-sm uppercase tracking-wider">Bilhete Liberado</p>
+                <p className="text-white/70 text-xs leading-relaxed">
+                  Seu pagamento foi identificado com sucesso! Boa sorte na Rodada #{selectedBetForCheckout?.round || gameState?.roundNumber || 1}.
+                </p>
+                {(checkoutPaymentId || selectedBetForCheckout?.paymentId) && (
+                  <p className="text-[10px] text-white/40 font-mono pt-1">
+                    ID: {checkoutPaymentId || selectedBetForCheckout?.paymentId}
+                  </p>
+                )}
+              </div>
+              <button
+                onClick={() => {
+                  resetCheckoutState();
+                  setView('history');
+                }}
+                className="w-full h-14 bg-emerald-500 text-white font-black rounded-2xl active:scale-95 transition-all"
+              >
+                VER MINHAS APOSTAS
+              </button>
+              <button
+                onClick={() => {
+                  resetCheckoutState();
+                  setView('bet');
+                }}
+                className="w-full h-12 border border-white/10 text-white/70 font-bold rounded-2xl active:scale-95 transition-all"
+              >
+                FAZER OUTRA APOSTA
+              </button>
+            </div>
+          ) : isLoadingPix ? (
+            <div className="py-12 flex flex-col items-center justify-center gap-4 text-center">
+              <Loader2 className="animate-spin text-indigo-400" size={40} />
+              <p className="text-white/60 text-sm font-medium">Gerando QR Code PIX seguro...</p>
+            </div>
+          ) : paymentError ? (
+            <div className="py-6 space-y-4 text-center">
+              <div className="bg-red-500/10 border border-red-500/20 rounded-3xl p-5">
+                <p className="text-red-400 font-bold text-sm">{paymentError}</p>
+              </div>
+              <button
+                onClick={() => selectedBetForCheckout && initiatePayment(selectedBetForCheckout)}
+                className="w-full h-14 bg-indigo-500 text-white font-black rounded-2xl flex items-center justify-center gap-2 active:scale-95 transition-all"
+              >
+                <RefreshCw size={18} /> TENTAR NOVAMENTE
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {qrImageSrc && (
+                <div className="bg-white p-4 rounded-3xl w-fit mx-auto shadow-xl">
+                  <img
+                    src={qrImageSrc}
+                    alt="QR Code PIX Mercado Pago"
+                    className="w-56 h-56 object-contain rounded-xl"
+                  />
+                </div>
+              )}
+
+              <div className="flex items-center justify-center gap-2 bg-amber-500/10 border border-amber-500/20 rounded-2xl px-4 py-3">
+                <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse" />
+                <span className="text-amber-300 text-xs font-black uppercase tracking-wider">
+                  Aguardando confirmação automática...
+                </span>
+              </div>
+
+              {checkoutQrCode && (
+                <div className="space-y-2">
+                  <label className="text-[10px] text-white/40 font-black uppercase tracking-widest block pl-1">
+                    PIX Copia e Cola
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={checkoutQrCode}
+                      className="flex-1 h-12 bg-white/5 border border-white/10 rounded-2xl px-4 text-white/70 text-xs font-mono outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleCopyToClipboard(checkoutQrCode)}
+                      className={cn(
+                        "h-12 px-4 rounded-2xl font-black text-xs flex items-center gap-1.5 shrink-0 transition-all active:scale-95",
+                        copied ? "bg-emerald-500 text-white" : "bg-indigo-500 text-white"
+                      )}
+                    >
+                      {copied ? <><Check size={16} /> COPIADO</> : <><Copy size={16} /> COPIAR</>}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {checkoutPaymentId && checkoutPaymentId.startsWith('mock_') && (
+                <div className="bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4 space-y-3 text-center">
+                  <p className="text-[11px] text-amber-200 font-bold">
+                    Ambiente de teste (token do Mercado Pago não configurado neste servidor).
+                  </p>
+                  <button
+                    type="button"
+                    disabled={isSimulatingSuccess}
+                    onClick={handleSimulatePaymentSuccess}
+                    className="w-full h-12 bg-amber-500 text-black font-black text-xs rounded-xl active:scale-95 transition-all disabled:opacity-50"
+                  >
+                    {isSimulatingSuccess ? 'CONFIRMANDO...' : 'SIMULAR PAGAMENTO APROVADO'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {!isAlreadyPaid && (
+          <>
+            <div className="bg-indigo-500/10 p-5 rounded-3xl border border-indigo-500/20 flex gap-3">
+              <div className="text-indigo-400 shrink-0"><Info size={18} /></div>
+              <p className="text-[11px] text-indigo-200/70 font-medium leading-relaxed">
+                Assim que o PIX for pago no aplicativo do seu banco, esta tela identifica o pagamento automaticamente em poucos segundos e libera sua aposta.
+              </p>
+            </div>
+
+            <button
+              onClick={() => {
+                resetCheckoutState();
+                setView('history');
+              }}
+              className="w-full h-14 border border-white/10 rounded-2xl text-white/60 font-black tracking-widest hover:text-white transition-all active:scale-95"
+            >
+              VOLTAR PARA MINHAS APOSTAS
+            </button>
+          </>
+        )}
+      </div>
+    );
+  };
 
   const renderRules = () => (
     <div className="space-y-8">
@@ -787,11 +1233,11 @@ export default function App() {
       
       <div className="space-y-4">
         {[
-          { icon: <Target className="text-indigo-400" />, title: "O Jogo", desc: "Escolha 15 números entre 1 e 25 por bilhete." },
+          { icon: <Target className="text-indigo-400" />, title: "O Jogo", desc: `Escolha 15 números entre 1 e 25 por bilhete (R$ ${formatBRL(VALOR_APOSTA)}).` },
           { icon: <Trophy className="text-emerald-400" />, title: "Premiação", desc: `Ganham todos que acertarem ${MIN_HITS_TO_WIN} ou mais números do sorteio.` },
           { icon: <ArrowUpCircle className="text-purple-400" />, title: "Acúmulo", desc: "Caso não haja ganhadores na rodada, 80% do prêmio acumula para o próximo sorteio." },
           { icon: <Wallet className="text-amber-400" />, title: "Divisão", desc: "20% do valor arrecadado é destinado à manutenção e operações do sistema." },
-          { icon: <Clock className="text-blue-400" />, title: "Confirmação", desc: "Toda aposta deve ser aprovada pela administração após o pagamento." }
+          { icon: <Clock className="text-blue-400" />, title: "Confirmação", desc: "Após o pagamento via PIX Mercado Pago, a aposta é liberada automaticamente." }
         ].map((rule, i) => (
           <div key={i} className="flex gap-6 p-6 bg-[#141418] rounded-[2rem] border border-white/5">
             <div className="w-12 h-12 bg-white/5 rounded-2xl flex items-center justify-center shrink-0">
@@ -852,13 +1298,28 @@ export default function App() {
         </div>
       </header>
 
-      <main className="flex-1 overflow-y-auto px-6 pb-24 no-scrollbar">
-        <div className="h-full animate-in fade-in duration-500">
+      <main ref={mainRef} className="flex-1 overflow-y-auto px-6 pb-24 no-scrollbar">
+        <div key={view} className={view === 'bet' ? 'h-full' : 'min-h-full'}>
             {view === 'home' && renderHome()}
             {view === 'bet' && renderBet()}
             {view === 'history' && renderHistory()}
             {view === 'rules' && renderRules()}
-            {view === 'checkout' && renderCheckout()}
+            {view === 'checkout' && (
+              <CheckoutErrorBoundary
+                onBack={() => {
+                  resetCheckoutState();
+                  setView('history');
+                }}
+                onRetry={() => {
+                  if (selectedBetForCheckout) {
+                    resetCheckoutState();
+                    initiatePayment(selectedBetForCheckout);
+                  }
+                }}
+              >
+                {renderCheckout()}
+              </CheckoutErrorBoundary>
+            )}
             {view === 'admin' && renderAdmin()}
         </div>
       </main>
@@ -908,36 +1369,59 @@ export default function App() {
 // Separate management components
 const AdminPanel = ({ onClose, gameState }: { onClose: () => void; gameState: GameState | null }) => {
   const [bets, setBets] = useState<Bet[]>([]);
-  const [activeTab, setActiveTab] = useState<'pending' | 'draw' | 'stats'>('pending');
+  const [activeTab, setActiveTab] = useState<'pending' | 'draw' | 'stats' | 'users'>('pending');
   const [resultInput, setResultInput] = useState<string>('');
   const [bonusInput, setBonusInput] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
+  const [usersList, setUsersList] = useState<UserProfile[]>([]);
+  const [userSearch, setUserSearch] = useState('');
+  const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
   const [usersCpfMap, setUsersCpfMap] = useState<Record<string, string>>({});
   const [usersEmailMap, setUsersEmailMap] = useState<Record<string, string>>({});
   const [usersWhatsappMap, setUsersWhatsappMap] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    const q = query(collection(db, 'bets'));
-    const unsubBets = onSnapshot(q, (snap) => {
-      setBets(snap.docs.map(d => ({ id: d.id, ...d.data() } as Bet)));
-    });
+    const q = query(collection(db, 'bets'), limit(500));
+    const unsubBets = onSnapshot(
+      q,
+      (snap) => {
+        setBets(
+          snap.docs
+            .map((d) => ({ id: d.id, ...d.data() } as Bet))
+            .filter((b) => b.userId !== 'deleted')
+        );
+      },
+      (err) => {
+        console.error('Erro ao listar apostas (admin):', err);
+      }
+    );
 
-    const usersUnsub = onSnapshot(collection(db, 'users'), (snap) => {
-      const cpfMap: Record<string, string> = {};
-      const emailMap: Record<string, string> = {};
-      const whatsappMap: Record<string, string> = {};
-      snap.docs.forEach(d => {
-        const data = d.data();
-        if (data.userId) {
-          if (data.cpf) cpfMap[data.userId] = data.cpf;
-          if (data.email) emailMap[data.userId] = data.email;
-          if (data.whatsapp) whatsappMap[data.userId] = data.whatsapp;
-        }
-      });
-      setUsersCpfMap(cpfMap);
-      setUsersEmailMap(emailMap);
-      setUsersWhatsappMap(whatsappMap);
-    });
+    const usersQuery = query(collection(db, 'users'), limit(500));
+    const usersUnsub = onSnapshot(
+      usersQuery,
+      (snap) => {
+        const cpfMap: Record<string, string> = {};
+        const emailMap: Record<string, string> = {};
+        const whatsappMap: Record<string, string> = {};
+        const list: UserProfile[] = [];
+        snap.docs.forEach((d) => {
+          const data = d.data() as UserProfile;
+          list.push(data);
+          if (data.userId) {
+            if (data.cpf) cpfMap[data.userId] = data.cpf;
+            if (data.email) emailMap[data.userId] = data.email;
+            if (data.whatsapp) whatsappMap[data.userId] = data.whatsapp;
+          }
+        });
+        setUsersList(list);
+        setUsersCpfMap(cpfMap);
+        setUsersEmailMap(emailMap);
+        setUsersWhatsappMap(whatsappMap);
+      },
+      (err) => {
+        console.error('Erro ao listar usuários (admin):', err);
+      }
+    );
 
     return () => {
       unsubBets();
@@ -947,24 +1431,42 @@ const AdminPanel = ({ onClose, gameState }: { onClose: () => void; gameState: Ga
 
   const handleApprove = async (id: string) => {
     if (!gameState) return;
-    const bet = bets.find(b => b.id === id);
-    if (!bet) return;
-    
+    const bet = bets.find((b) => b.id === id);
+    if (!bet || bet.status !== 'pending') return;
+
     setIsProcessing(true);
     try {
-      await updateDoc(doc(db, 'bets', id), { status: 'active' });
-      await updateDoc(doc(db, 'system', 'state'), {
-        currentPool: increment(VALOR_APOSTA)
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'bets', id), {
+        status: 'active',
+        paymentId: bet.paymentId || `manual_${Date.now()}`,
+        paidAt: serverTimestamp(),
       });
+      batch.set(
+        doc(db, 'system', 'state'),
+        {
+          currentPool: increment(VALOR_APOSTA),
+          lastActivatedBetId: id,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      await batch.commit();
     } catch (e) {
       console.error(e);
+      alert('Erro ao aprovar aposta.');
     } finally {
       setIsProcessing(false);
     }
   };
 
   const handleReject = async (id: string) => {
-    await updateDoc(doc(db, 'bets', id), { status: 'loser' }); // or delete
+    try {
+      await updateDoc(doc(db, 'bets', id), { status: 'loser' });
+    } catch (e) {
+      console.error(e);
+      alert('Erro ao recusar aposta.');
+    }
   };
 
   const handleAddBonus = async () => {
@@ -1027,8 +1529,8 @@ const AdminPanel = ({ onClose, gameState }: { onClose: () => void; gameState: Ga
       const currentRound = gameState.roundNumber || 1;
       console.log("Processando Rodada:", currentRound);
 
-      // Pegamos todas as apostas da rodada atual que estão pendentes ou ativas
-      const activeBets = bets.filter(b => b.round === currentRound && (b.status === 'active' || b.status === 'pending'));
+      // Considera apenas apostas pagas/ativas da rodada atual
+      const activeBets = bets.filter(b => b.round === currentRound && b.status === 'active');
       
       console.log(`Encontradas ${activeBets.length} apostas para processar.`);
 
@@ -1109,7 +1611,6 @@ const AdminPanel = ({ onClose, gameState }: { onClose: () => void; gameState: Ga
         : `RODADA FINALIZADA!\n\nNinguém acertou ${MIN_HITS_TO_WIN}+ pontos.\nO prêmio de R$ ${totalPrizePool.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} foi ACUMULADO para a próxima rodada!`;
 
       alert(message);
-      window.location.reload(); 
     } catch (e: any) {
       console.error("Erro no sorteio:", e);
       alert('ERRO AO FINALIZAR RODADA: ' + (e.message || 'Verifique se você é o administrador autorizado.'));
@@ -1187,21 +1688,22 @@ const AdminPanel = ({ onClose, gameState }: { onClose: () => void; gameState: Ga
         </button>
       </div>
 
-      <div className="flex gap-2 mb-8 bg-[#141418] p-1.5 rounded-2xl border border-white/5">
+      <div className="flex gap-1.5 mb-6 bg-[#141418] p-1.5 rounded-2xl border border-white/5">
         {[
-          { id: 'pending', label: 'Pendentes', icon: <Clock size={14} /> },
-          { id: 'draw', label: 'Sorteio', icon: <Target size={14} /> },
-          { id: 'stats', label: 'Estatísticas', icon: <History size={14} /> }
+          { id: 'pending', label: 'Pendentes', icon: <Clock size={13} /> },
+          { id: 'draw', label: 'Sorteio', icon: <Target size={13} /> },
+          { id: 'stats', label: 'Stats', icon: <History size={13} /> },
+          { id: 'users', label: 'Usuários', icon: <UserIcon size={13} /> }
         ].map(tab => (
           <button
             key={tab.id}
-            onClick={() => setActiveTab(tab.id as any)}
+            onClick={() => setActiveTab(tab.id as 'pending' | 'draw' | 'stats' | 'users')}
             className={cn(
-              "flex-1 h-12 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition-all",
+              "flex-1 h-11 rounded-xl text-[10px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all px-1",
               activeTab === tab.id ? "bg-indigo-500 text-white shadow-lg" : "text-white/40 hover:text-white"
             )}
           >
-            {tab.icon} {tab.label}
+            {tab.icon} <span>{tab.label}</span>
           </button>
         ))}
       </div>
@@ -1217,7 +1719,7 @@ const AdminPanel = ({ onClose, gameState }: { onClose: () => void; gameState: Ga
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-3">
                       <div className="w-8 h-8 rounded-lg bg-indigo-500/10 flex items-center justify-center text-indigo-400 font-bold text-xs uppercase">
-                        {bet.userName[0]}
+                        {bet.userName?.[0] || '?'}
                       </div>
                       <div>
                         <div className="text-sm font-bold text-white leading-none">{bet.userName}</div>
@@ -1476,6 +1978,230 @@ const AdminPanel = ({ onClose, gameState }: { onClose: () => void; gameState: Ga
             </div>
           </div>
         )}
+
+        {activeTab === 'users' && (() => {
+          const term = userSearch.trim().toLowerCase();
+          const digitsTerm = term.replace(/\D/g, '');
+          const filteredUsers = usersList
+            .filter((u) => {
+              if (!term) return true;
+              const nameMatch = (u.name || '').toLowerCase().includes(term);
+              const emailMatch = (u.email || '').toLowerCase().includes(term);
+              const cpfDigits = (u.cpf || '').replace(/\D/g, '');
+              const whatsDigits = (u.whatsapp || '').replace(/\D/g, '');
+              const cpfMatch = digitsTerm ? cpfDigits.includes(digitsTerm) : false;
+              const whatsMatch = digitsTerm ? whatsDigits.includes(digitsTerm) : false;
+              return nameMatch || emailMatch || cpfMatch || whatsMatch;
+            })
+            .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+
+          return (
+            <div className="space-y-4">
+              <div className="bg-[#141418] border border-white/5 rounded-3xl p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-white font-black text-sm">Usuários Cadastrados ({filteredUsers.length})</h4>
+                </div>
+                <input
+                  type="text"
+                  value={userSearch}
+                  onChange={(e) => setUserSearch(e.target.value)}
+                  placeholder="Buscar por nome, CPF, WhatsApp ou e-mail..."
+                  className="w-full h-12 bg-white/5 border border-white/10 rounded-2xl px-4 text-white text-xs outline-none focus:border-indigo-500/50"
+                />
+                <div className="bg-indigo-500/10 border border-indigo-500/20 rounded-2xl p-3 flex gap-2.5">
+                  <Info size={16} className="text-indigo-400 shrink-0 mt-0.5" />
+                  <p className="text-[11px] text-indigo-200/75 leading-relaxed">
+                    Por segurança, senhas são criptografadas pelo sistema de autenticação e não ficam salvas nem visíveis. Se um usuário esquecer a senha, exclua a conta no Firebase Authentication para ele recadastrar.
+                  </p>
+                </div>
+              </div>
+
+              {filteredUsers.length === 0 ? (
+                <div className="py-16 text-center opacity-40 italic text-sm">
+                  Nenhum usuário encontrado.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredUsers.map((u) => {
+                    const userBets = bets
+                      .filter((b) => b.userId === u.userId)
+                      .sort((a, b) => {
+                        const timeA = a.createdAt?.toMillis ? a.createdAt.toMillis() : (a.createdAt?.seconds ? a.createdAt.seconds * 1000 : Number(a.createdAt || 0));
+                        const timeB = b.createdAt?.toMillis ? b.createdAt.toMillis() : (b.createdAt?.seconds ? b.createdAt.seconds * 1000 : Number(b.createdAt || 0));
+                        return timeB - timeA;
+                      });
+                    const activeCount = userBets.filter((b) => b.status === 'active').length;
+                    const pendingCount = userBets.filter((b) => b.status === 'pending').length;
+                    const cleanWhats = (u.whatsapp || '').replace(/\D/g, '');
+                    const isExpanded = expandedUserId === u.userId;
+
+                    return (
+                      <div
+                        key={u.userId}
+                        className={cn(
+                          "bg-[#141418] border rounded-3xl overflow-hidden transition-all",
+                          isExpanded ? "border-indigo-500/40" : "border-white/5"
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setExpandedUserId(isExpanded ? null : u.userId)}
+                          className="w-full p-5 space-y-3 text-left active:bg-white/[0.02] transition-colors"
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div className="w-10 h-10 rounded-2xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center text-indigo-400 font-black text-sm uppercase shrink-0">
+                                {u.name?.[0] || '?'}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="text-white font-bold text-sm truncate">{u.name || 'Sem nome'}</div>
+                                <div className="text-[10px] text-white/40 truncate">{u.email || 'Sem e-mail'}</div>
+                              </div>
+                            </div>
+                            <span className={cn(
+                              "text-[9px] font-black uppercase px-2.5 py-1 rounded-lg shrink-0",
+                              u.role === 'admin' ? "bg-amber-500/15 text-amber-400" : "bg-white/5 text-white/50"
+                            )}>
+                              {u.role === 'admin' ? 'Admin' : 'Usuário'}
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2 text-xs">
+                            <div className="bg-white/5 rounded-xl px-3 py-2">
+                              <div className="text-[9px] text-white/40 font-black uppercase tracking-wider">CPF</div>
+                              <div className="text-white/90 font-mono text-[11px]">{u.cpf || 'Não informado'}</div>
+                            </div>
+                            <div className="bg-white/5 rounded-xl px-3 py-2">
+                              <div className="text-[9px] text-white/40 font-black uppercase tracking-wider">WhatsApp</div>
+                              <div className="text-white/90 font-mono text-[11px]">{u.whatsapp || 'Não informado'}</div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between pt-1 gap-2">
+                            <div className="flex items-center gap-2 text-[10px] font-bold flex-wrap">
+                              <span className="text-emerald-400">{activeCount} paga(s)</span>
+                              <span className="text-white/20">•</span>
+                              <span className="text-amber-400">{pendingCount} pendente(s)</span>
+                              <span className="text-indigo-300/70 ml-1">
+                                {isExpanded ? '▲ Ocultar apostas' : '▼ Ver apostas'}
+                              </span>
+                            </div>
+                            {cleanWhats.length >= 10 && (
+                              <a
+                                href={`https://wa.me/${cleanWhats.startsWith('55') ? cleanWhats : `55${cleanWhats}`}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="text-[10px] font-black uppercase tracking-wider bg-emerald-500/15 text-emerald-400 px-3 py-1.5 rounded-xl border border-emerald-500/20 shrink-0"
+                              >
+                                WhatsApp
+                              </a>
+                            )}
+                          </div>
+                        </button>
+
+                        {isExpanded && (
+                          <div className="border-t border-white/5 bg-black/20 p-4 space-y-3">
+                            <div className="text-[10px] font-black uppercase tracking-widest text-white/40 px-1">
+                              Apostas de {u.name || 'Usuário'} ({userBets.length})
+                            </div>
+
+                            {userBets.length === 0 ? (
+                              <div className="py-6 text-center text-white/30 text-xs italic">
+                                Este usuário ainda não possui apostas registradas.
+                              </div>
+                            ) : (
+                              userBets.map((bet) => (
+                                <div
+                                  key={bet.id}
+                                  className={cn(
+                                    "rounded-2xl p-4 border space-y-3",
+                                    bet.status === 'pending'
+                                      ? "bg-amber-500/5 border-amber-500/30"
+                                      : bet.status === 'active'
+                                        ? "bg-white/5 border-indigo-500/20"
+                                        : bet.status === 'winner'
+                                          ? "bg-emerald-500/5 border-emerald-500/30"
+                                          : "bg-white/[0.03] border-white/5"
+                                  )}
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div>
+                                      <div className="text-[10px] font-black text-indigo-400 tracking-widest">
+                                        SÉRIE: {bet.serial}
+                                      </div>
+                                      <div className="text-[10px] text-white/40 mt-0.5">
+                                        Rodada #{bet.round} • Ticket #{bet.id?.slice(-6).toUpperCase()}
+                                      </div>
+                                      {bet.paymentId && (
+                                        <div className="text-[9px] text-white/30 font-mono mt-0.5">
+                                          PIX ID: {bet.paymentId}
+                                        </div>
+                                      )}
+                                    </div>
+                                    <span className={cn(
+                                      "text-[9px] font-black uppercase px-2.5 py-1 rounded-lg shrink-0",
+                                      bet.status === 'pending' ? "bg-amber-500/15 text-amber-400" :
+                                      bet.status === 'active' ? "bg-emerald-500/15 text-emerald-400" :
+                                      bet.status === 'winner' ? "bg-emerald-500/25 text-emerald-300" :
+                                      "bg-red-500/15 text-red-400"
+                                    )}>
+                                      {bet.status === 'pending' ? 'Pendente' :
+                                       bet.status === 'active' ? 'Paga / Ativa' :
+                                       bet.status === 'winner' ? 'Ganhadora' : 'Encerrada'}
+                                    </span>
+                                  </div>
+
+                                  <div className="flex flex-wrap gap-1">
+                                    {bet.numbers.map((n) => (
+                                      <span
+                                        key={n}
+                                        className="w-6 h-6 rounded-md bg-white/10 text-white flex items-center justify-center text-[10px] font-bold"
+                                      >
+                                        {n}
+                                      </span>
+                                    ))}
+                                  </div>
+
+                                  {bet.hits !== undefined && (
+                                    <div className="text-[10px] text-white/50 font-bold">
+                                      Acertos: <span className="text-indigo-400">{bet.hits}</span>
+                                    </div>
+                                  )}
+
+                                  {bet.status === 'pending' && bet.id && (
+                                    <div className="flex gap-2 pt-1">
+                                      <button
+                                        type="button"
+                                        disabled={isProcessing}
+                                        onClick={() => handleApprove(bet.id!)}
+                                        className="flex-1 h-10 bg-emerald-500 disabled:opacity-40 rounded-xl text-white text-[10px] font-black uppercase tracking-widest active:scale-95 transition-all"
+                                      >
+                                        {isProcessing ? 'LIBERANDO...' : 'LIBERAR APOSTA'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isProcessing}
+                                        onClick={() => handleReject(bet.id!)}
+                                        className="flex-1 h-10 bg-red-500/10 border border-red-500/20 disabled:opacity-40 text-red-400 rounded-xl text-[10px] font-black uppercase tracking-widest active:scale-95 transition-all"
+                                      >
+                                        RECUSAR
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </div>
     </motion.div>
   );
